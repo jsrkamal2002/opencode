@@ -25,7 +25,7 @@ import type {
   Toast,
 } from "@opencode/plugin/tui/context"
 import type { Placement, PlacementKind } from "./structure"
-import { infoStringToFiletype, type MarkdownCodeBlockRenderer } from "@opentui/core"
+import { infoStringToFiletype, type CliRenderer, type MarkdownCodeBlockRenderer } from "@opentui/core"
 import { useRenderer } from "@opentui/solid"
 import { useClient } from "../context/client"
 import { useData } from "../context/data"
@@ -180,7 +180,7 @@ export function createPluginContext(input: {
       return host.location.current
     },
     app: { version: host.app.version, channel: host.app.channel },
-    renderer: host.renderer,
+    renderer: untrackedRenderer(host.renderer),
     client: host.client.api,
     data: host.data,
     attention: host.attention,
@@ -343,6 +343,48 @@ export function createPluginContext(input: {
     },
   }
   return context
+}
+
+// The renderer emits events such as focused_editor from inside its own reactive
+// computations. A plugin listener that reads a signal would subscribe that
+// computation, and another listener writing the signal would re-run it, re-emit,
+// and loop until the TUI is unresponsive. Run each listener untracked so plugin
+// state never joins the host's dependency graph.
+function untrackedRenderer(renderer: CliRenderer): CliRenderer {
+  const wrapped = new WeakMap<(...args: unknown[]) => void, (...args: unknown[]) => void>()
+  const untracked = (listener: (...args: unknown[]) => void) => {
+    const existing = wrapped.get(listener)
+    if (existing) return existing
+    const result = function (this: unknown, ...args: unknown[]) {
+      return untrack(() => listener.apply(this, args))
+    }
+    wrapped.set(listener, result)
+    return result
+  }
+  const registering = new Set(["on", "addListener", "once", "prependListener", "prependOnceListener"])
+  const unregistering = new Set(["off", "removeListener"])
+  const proxy: CliRenderer = new Proxy(renderer, {
+    get(target, key) {
+      // oxlint-disable-next-line no-restricted-globals -- Proxy forwarding requires receiver-aware property access.
+      const value = Reflect.get(target, key, target)
+      if (typeof key === "string" && (registering.has(key) || unregistering.has(key))) {
+        return (event: string | symbol, listener?: (...args: unknown[]) => void) => {
+          const resolved = registering.has(key)
+            ? listener && untracked(listener)
+            : listener && (wrapped.get(listener) ?? listener)
+          // oxlint-disable-next-line no-restricted-globals -- The renderer's listener methods must run with the renderer as receiver.
+          Reflect.apply(value as (...args: unknown[]) => unknown, target, [event, resolved])
+          return proxy
+        }
+      }
+      return typeof value === "function" ? value.bind(target) : value
+    },
+    set(target, key, value) {
+      // oxlint-disable-next-line no-restricted-globals -- Proxy forwarding requires receiver-aware property assignment.
+      return Reflect.set(target, key, value, target)
+    },
+  })
+  return proxy
 }
 
 // A dialog promise must settle exactly once even when confirm and close

@@ -1,10 +1,12 @@
 import { expect, test } from "bun:test"
+import { EventEmitter } from "node:events"
 import { createPluginContext, type Registry, type usePluginHost } from "../src/plugin/api"
 import { model, renderLocal } from "./fixture/local"
 
 // Eagerly read host services need a shape; model access goes through the real LocalProvider.
 function pluginModel(local: ReturnType<typeof usePluginHost>["local"]) {
   const host = {
+    renderer: new EventEmitter(),
     app: {},
     client: {},
     keymap: {},

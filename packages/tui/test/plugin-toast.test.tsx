@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test"
+import { EventEmitter } from "node:events"
 import type { Route } from "@opencode/plugin/tui/context"
 import { createPluginContext, type Registry, type usePluginHost } from "../src/plugin/api"
 
@@ -20,6 +21,7 @@ function setup(route: Route) {
   const shown: Shown[] = []
   const navigated: Route[] = []
   const host = {
+    renderer: new EventEmitter(),
     app: { version: "test", channel: "test" },
     client: { api: {} },
     keymap: {},
