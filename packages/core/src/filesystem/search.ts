@@ -1,8 +1,10 @@
 export * as FileSystemSearch from "./search.js"
 
 import { makeLocationNode } from "@opencode/util/effect/app-node"
+import { FSUtil } from "@opencode/util/fs-util"
+import { statSync } from "node:fs"
 import path from "path"
-import { Clock, Context, Deferred, Duration, Effect, Layer, Scope } from "effect"
+import { Clock, Context, Deferred, Duration, Effect, Fiber, Layer, Scope, Stream } from "effect"
 import { Fff } from "#fff"
 import fuzzysort from "fuzzysort"
 import { FileSystem } from "@opencode/schema/filesystem"
@@ -12,6 +14,7 @@ import { Ripgrep } from "../ripgrep.js"
 import { RelativePath } from "../schema.js"
 import { UnavailableError } from "./error.js"
 import { Protected } from "./protected.js"
+import { Watcher } from "./watcher.js"
 
 export interface Interface {
   readonly find: (input: FileSystem.FindInput) => Effect.Effect<FileSystem.Entry[], UnavailableError>
@@ -25,6 +28,7 @@ export class Service extends Context.Service<Service, Interface>()("@opencode/Fi
 
 const REFRESH_INTERVAL = Duration.toMillis("10 seconds")
 type Prepared = ReturnType<typeof fuzzysort.prepare>
+type Found = { path: string; type: "file" | "directory"; score: number }
 
 function emptyIndex() {
   return { files: new Map<string, Prepared>(), directories: new Map<string, Prepared>() }
@@ -124,6 +128,14 @@ const FFF_SCAN_WAIT = Duration.seconds(3)
 
 type CreatePicker = (options: Fff.Init) => Fff.Result<Fff.Picker>
 
+function isDirectory(target: string) {
+  try {
+    return statSync(target).isDirectory()
+  } catch {
+    return false
+  }
+}
+
 function createPicker(
   create: CreatePicker,
   directory: string,
@@ -147,6 +159,46 @@ export const makeFffLayer = (create: CreatePicker) =>
     Service,
     Effect.gen(function* () {
       const location = yield* Location.Service
+      const watcher = yield* Watcher.Service
+      const scope = yield* Effect.scope
+      // fff's live index only registers the immediate parent of a new file and skips new
+      // directories that contain no files, so track the directories it misses and merge them
+      // into directory results. A restart is not required once they are tracked here.
+      const tracked = new Map<string, Prepared>()
+      const track = (relative: string) => {
+        if (relative === ".") return
+        const parts = relative.split("/")
+        parts.forEach((_, index) => {
+          const directory = parts.slice(0, index + 1).join("/")
+          if (!tracked.has(directory)) tracked.set(directory, fuzzysort.prepare(directory))
+        })
+      }
+      const untrack = (relative: string) => {
+        const nested = `${relative}/`
+        for (const directory of tracked.keys())
+          if (directory === relative || directory.startsWith(nested)) tracked.delete(directory)
+      }
+      const trackUpdate = (update: Watcher.Update) => {
+        const relative = path.relative(location.directory, update.path)
+        if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) return
+        const normalized = relative.split(path.sep).join("/")
+        if (update.type === "delete") return untrack(normalized)
+        // A created file implies its ancestors; a created directory is itself missing from fff's index.
+        track(isDirectory(update.path) ? normalized : path.posix.dirname(normalized))
+      }
+      const watchDirectories = Effect.gen(function* () {
+        // Wait for the native subscription before the search returns so a directory
+        // created right after it is still delivered.
+        const ready = yield* Deferred.make<void>()
+        const updates = yield* watcher.subscribe(
+          { path: location.directory, type: "directory", ignore: FSUtil.ignoreGlobs },
+          Deferred.succeed(ready, undefined),
+        )
+        const running = yield* Stream.runForEach(updates, (update) => Effect.sync(() => trackUpdate(update))).pipe(
+          Effect.forkIn(scope),
+        )
+        yield* Effect.raceFirst(Deferred.await(ready), Fiber.await(running))
+      })
       let state: { readonly result: ReturnType<typeof createPicker>; scanned: boolean } | "closed" | undefined
       // The layer owns the picker before it exists: creating and publishing it is one synchronous,
       // uninterruptible step, so an interrupted search can't leave a native picker without this finalizer.
@@ -170,6 +222,7 @@ export const makeFffLayer = (create: CreatePicker) =>
           if (created) yield* Effect.logWarning("failed to initialize fff", { error: current.result.error })
           return undefined
         }
+        if (created) yield* watchDirectories
         if (!current.scanned) {
           const value = current.result.value
           yield* Effect.gen(function* () {
@@ -179,15 +232,30 @@ export const makeFffLayer = (create: CreatePicker) =>
         }
         return current.result.value
       })
+      const withTracked = (items: Found[], query: string, limit: number) => {
+        const seen = new Set(items.map((item) => item.path.replace(/\/$/, "")))
+        const matches = query
+          ? fuzzysort.go(query, [...tracked.values()], { limit })
+          : [...tracked.keys()].slice(0, limit).map((target) => ({ target }))
+        if (query) fuzzysort.cleanup()
+        return [
+          ...items,
+          ...matches
+            .map((match) => match.target)
+            .filter((directory) => !seen.has(directory))
+            .map((directory) => ({ path: `${directory}/`, type: "directory" as const, score: 0 })),
+        ]
+      }
       return Service.of({
         find: (input) =>
           Effect.gen(function* () {
             const finder = yield* picker
             if (!finder) return []
+            const query = input.query.trim()
             const options = { pageIndex: 0, pageSize: input.limit ?? 50 }
-            const items = (() => {
+            const items: Found[] = (() => {
               if (input.type === "file") {
-                const found = finder.fileSearch(input.query.trim(), options)
+                const found = finder.fileSearch(query, options)
                 if (!found.ok) throw found.error
                 return found.value.items.map((item, index) => ({
                   path: item.relativePath,
@@ -196,7 +264,7 @@ export const makeFffLayer = (create: CreatePicker) =>
                 }))
               }
               if (input.type === "directory") {
-                const found = finder.directorySearch(input.query.trim(), options)
+                const found = finder.directorySearch(query, options)
                 if (!found.ok) throw found.error
                 return found.value.items.map((item, index) => ({
                   path: item.relativePath,
@@ -204,7 +272,7 @@ export const makeFffLayer = (create: CreatePicker) =>
                   score: found.value.scores[index]?.total ?? 0,
                 }))
               }
-              const found = finder.mixedSearch(input.query.trim(), options)
+              const found = finder.mixedSearch(query, options)
               if (!found.ok) throw found.error
               return found.value.items.map((item, index) => ({
                 path: item.item.relativePath,
@@ -212,7 +280,7 @@ export const makeFffLayer = (create: CreatePicker) =>
                 score: found.value.scores[index]?.total ?? 0,
               }))
             })()
-            return items
+            return (input.type === "file" ? items : withTracked(items, query, options.pageSize))
               .sort((a, b) => b.score - a.score || a.path.length - b.path.length)
               .map((item) => {
                 const relative = item.path.replaceAll("\\", "/").replace(/\/$/, "")
@@ -239,7 +307,11 @@ const layer = (options?: Options) =>
       if (options?.fff === false || (options?.fff === undefined && process.platform === "win32") || !Fff.available())
         return ripgrepLayer
       // Non-VCS locations can contain many repositories, so avoid eagerly content-indexing the entire aggregate tree.
-      return location.vcs && !Protected.isHome(location.directory) ? fffLayer : ripgrepLayer
+      if (!location.vcs || Protected.isHome(location.directory)) return ripgrepLayer
+      // The location watcher is built from this node's dependencies; hand the instance to fff
+      // so both selection branches keep the same layer requirements.
+      const watcher = yield* Watcher.Service
+      return fffLayer.pipe(Layer.provide(Layer.succeed(Watcher.Service, watcher)))
     }),
   )
 
@@ -247,7 +319,7 @@ export function configured(options?: Options) {
   return makeLocationNode({
     service: Service,
     layer: layer(options),
-    deps: [Location.node, Environment.node, Ripgrep.node],
+    deps: [Location.node, Environment.node, Ripgrep.node, Watcher.node],
   })
 }
 

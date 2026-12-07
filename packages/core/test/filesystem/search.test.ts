@@ -1,6 +1,6 @@
 import { describe, expect, spyOn } from "bun:test"
 import fuzzysort from "fuzzysort"
-import { mkdir } from "node:fs/promises"
+import { mkdir, rm } from "node:fs/promises"
 import os from "os"
 import path from "path"
 import { Context, Deferred, Effect, Exit, Fiber, Layer, Scope } from "effect"
@@ -11,6 +11,7 @@ import { Environment } from "@opencode/core/environment/index"
 import { FileSystem } from "@opencode/core/filesystem"
 import { Protected } from "@opencode/core/filesystem/protected"
 import { FileSystemSearch } from "@opencode/core/filesystem/search"
+import { Watcher } from "@opencode/core/filesystem/watcher"
 import { Location } from "@opencode/core/location"
 import { Ripgrep } from "@opencode/core/ripgrep"
 import { AbsolutePath, RelativePath } from "@opencode/core/schema"
@@ -35,8 +36,8 @@ const ripgrepStub = (entry: string, onFind: (input: Ripgrep.FindInput) => void) 
     }),
   )
 
-const fakeFff = () => {
-  const state = { scanning: true, files: [] as string[], created: 0, destroyed: 0 }
+const fakeFff = (directory = path.join(os.tmpdir(), "opencode-fff-fake")) => {
+  const state = { scanning: true, files: [] as string[], directories: [] as string[], created: 0, destroyed: 0 }
   const create: Parameters<typeof FileSystemSearch.makeFffLayer>[0] = () => {
     state.created++
     const search = () => ({
@@ -46,33 +47,52 @@ const fakeFff = () => {
         scores: state.files.map(() => ({ total: 1 })),
       },
     })
+    const directorySearch = () => ({
+      ok: true as const,
+      value: {
+        items: state.directories.map((relativePath) => ({ relativePath })),
+        scores: state.directories.map(() => ({ total: 1 })),
+      },
+    })
     return {
       ok: true,
       value: {
         destroy: () => void state.destroyed++,
         isScanning: () => state.scanning,
         fileSearch: search,
-        directorySearch: () => ({ ok: true, value: { items: [], scores: [] } }),
-        mixedSearch: () => ({ ok: true, value: { items: [], scores: [] } }),
+        directorySearch,
+        mixedSearch: () => ({
+          ok: true,
+          value: {
+            items: state.directories.map((relativePath) => ({ type: "directory" as const, item: { relativePath } })),
+            scores: state.directories.map(() => ({ total: 1 })),
+          },
+        }),
       },
     }
   }
-  const layer = FileSystemSearch.makeFffLayer(create).pipe(
-    Layer.provide(
-      Layer.succeed(
-        Location.Service,
-        Location.Service.of(location({ directory: AbsolutePath.make(path.join(os.tmpdir(), "opencode-fff-fake")) })),
+  const watcher = Watcher.testLayer
+  const layer: Layer.Layer<FileSystemSearch.Service | Watcher.Test> = Layer.merge(
+    FileSystemSearch.makeFffLayer(create).pipe(
+      Layer.provide(
+        Layer.succeed(Location.Service, Location.Service.of(location({ directory: AbsolutePath.make(directory) }))),
       ),
+      Layer.provide(watcher),
     ),
+    watcher,
   )
   return { state, layer }
 }
 
-const buildSearch = (layer: Layer.Layer<FileSystemSearch.Service>) =>
+const buildSearch = (layer: Layer.Layer<FileSystemSearch.Service | Watcher.Test>) =>
   Effect.gen(function* () {
     const scope = yield* Scope.make()
     const context = yield* Layer.buildWithScope(layer, scope)
-    return { scope, search: Context.get(context, FileSystemSearch.Service) }
+    return {
+      scope,
+      search: Context.get(context, FileSystemSearch.Service),
+      watcher: Context.get(context, Watcher.Test),
+    }
   })
 
 const findFiles = (search: FileSystemSearch.Interface) =>
@@ -146,6 +166,56 @@ describe("FileSystemSearch", () => {
     }),
   )
 
+  it.live("tracks directories created after the fff scan, including empty ones", () =>
+    Effect.gen(function* () {
+      const directory = (yield* Effect.acquireDisposable(Effect.promise(() => tmpdir("opencode-fff-tracked-")))).path
+      const fff = fakeFff(directory)
+      fff.state.scanning = false
+      const { scope, search, watcher } = yield* buildSearch(fff.layer)
+      expect(yield* search.find({ query: "anything", type: "directory" })).toEqual([])
+
+      const empty = path.join(directory, "newempty")
+      yield* Effect.promise(() => mkdir(empty, { recursive: true }))
+      yield* watcher.emit({ type: "create", path: empty })
+      const found = yield* search
+        .find({ query: "newempty", type: "directory" })
+        .pipe(Effect.repeat({ until: (entries) => entries.length > 0 }), Effect.timeout("2 seconds"))
+      expect(found.map((entry) => entry.path)).toEqual([RelativePath.make(`newempty${path.sep}`)])
+
+      yield* Effect.promise(() => rm(empty, { recursive: true }))
+      yield* watcher.emit({ type: "delete", path: empty })
+      const gone = yield* search
+        .find({ query: "newempty", type: "directory" })
+        .pipe(Effect.repeat({ until: (entries) => entries.length === 0 }), Effect.timeout("2 seconds"))
+      expect(gone).toEqual([])
+      yield* Scope.close(scope, Exit.void)
+    }),
+  )
+
+  it.live("adds every ancestor of a newly indexed file", () =>
+    Effect.gen(function* () {
+      const directory = (yield* Effect.acquireDisposable(Effect.promise(() => tmpdir("opencode-fff-ancestors-")))).path
+      const fff = fakeFff(directory)
+      fff.state.scanning = false
+      const { scope, search, watcher } = yield* buildSearch(fff.layer)
+      yield* search.find({ query: "anything", type: "directory" })
+
+      const nested = path.join(directory, "newdeep/sub")
+      yield* Effect.promise(() => mkdir(nested, { recursive: true }))
+      const file = path.join(nested, "file.txt")
+      yield* Effect.promise(() => Bun.write(file, "x"))
+      yield* watcher.emit({ type: "create", path: file })
+      const found = yield* search
+        .find({ query: "newdeep", type: "directory" })
+        .pipe(Effect.repeat({ until: (entries) => entries.length === 2 }), Effect.timeout("2 seconds"))
+      expect(found.map((entry) => entry.path).toSorted()).toEqual([
+        RelativePath.make(`newdeep${path.sep}`),
+        RelativePath.make(`newdeep/sub${path.sep}`),
+      ])
+      yield* Scope.close(scope, Exit.void)
+    }),
+  )
+
   it.live("honors wildcard directory rules from .gitignore", () =>
     Effect.gen(function* () {
       const directory = (yield* Effect.acquireDisposable(Effect.promise(() => tmpdir("opencode-fff-ignore-")))).path
@@ -166,6 +236,7 @@ describe("FileSystemSearch", () => {
             ),
           ),
         ),
+        Layer.provide(Watcher.testLayer),
       )
       yield* Effect.gen(function* () {
         const search = yield* FileSystemSearch.Service
@@ -191,6 +262,7 @@ describe("FileSystemSearch", () => {
             ),
           ),
         ),
+        Layer.provide(Watcher.testLayer),
       )
       yield* Effect.gen(function* () {
         const search = yield* FileSystemSearch.Service
