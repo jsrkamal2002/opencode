@@ -5,7 +5,20 @@ import type { Model } from "@opencode/schema/model"
 import type { Provider } from "@opencode/schema/provider"
 import type { Skill } from "@opencode/schema/skill"
 import { FSUtil } from "@opencode/util/fs-util"
-import { Cause, Deferred, Effect, Exit, Schedule, Semaphore, Stream, SubscriptionRef } from "effect"
+import {
+  Cause,
+  Clock,
+  Context,
+  Deferred,
+  Duration,
+  Effect,
+  Exit,
+  Ref,
+  Schedule,
+  Semaphore,
+  Stream,
+  SubscriptionRef,
+} from "effect"
 import { ACPError } from "./error"
 
 export const builtinCommands = new Map([
@@ -142,8 +155,39 @@ const load = Effect.fn("cli.acp.catalog.load")(function* (client: OpenCodeClient
   yield* client.plugin
     .list({ location: { directory: cwd } })
     .pipe(Effect.repeat({ until: (plugins) => plugins.data.length > 0, schedule: poll }), Effect.ignore)
+  yield* settle(client, cwd)
   return yield* read(client, cwd).pipe(
     Effect.retry({ while: (error) => error._tag === "ACPCatalogNotReadyError", schedule: poll }),
+  )
+})
+
+// Providers can register models after activation finishes (remote discovery, config packages resolving late).
+// A one-shot client owns that wait: sample the enabled model set until it has been quiet long enough to include
+// a registration that lands a second after setup returns, bounded by the poll budget.
+export const SettleTimeout = Context.Reference<Duration.Input>("@opencode/cli/acp/Catalog/SettleTimeout", {
+  defaultValue: () => "1500 millis",
+})
+
+const settle = Effect.fnUntraced(function* (client: OpenCodeClient, cwd: string) {
+  const settleFor = Duration.toMillis(yield* SettleTimeout)
+  const seen = yield* Ref.make<{ readonly key: string; readonly at: number } | undefined>(undefined)
+  yield* client.model.list({ location: { directory: cwd } }).pipe(
+    Effect.map((result) =>
+      result.data
+        .filter((model) => model.enabled)
+        .map((model) => `${model.providerID}/${model.id}`)
+        .sort()
+        .join("\n"),
+    ),
+    Effect.flatMap((key) =>
+      Effect.flatMap(Clock.currentTimeMillis, (now) =>
+        Ref.modify(seen, (previous) =>
+          previous?.key === key ? [now - previous.at >= settleFor, previous] : [false, { key, at: now }],
+        ),
+      ),
+    ),
+    Effect.repeat({ while: (settled) => !settled, schedule: poll }),
+    Effect.ignore,
   )
 })
 

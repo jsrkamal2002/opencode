@@ -35,6 +35,7 @@ import { createTwoFilesPatch } from "diff"
 import { Duration, Effect, Exit, Logger, Option, Schema, Scope } from "effect"
 import { FetchHttpClient } from "effect/http"
 import { ACP } from "../../src/acp/agent"
+import { ACPCatalog } from "../../src/acp/catalog"
 import { ACPTurn } from "../../src/acp/turn"
 
 // The fake server sends and stores the wire form of each value.
@@ -157,6 +158,8 @@ export type WireOptions = {
     signal: AbortSignal,
   ) => CreateElicitationResponse | Promise<CreateElicitationResponse>
   readonly cancelDrainTimeout?: Duration.Input
+  /** Defaults to a short window so unrelated tests do not pay the production catalog settle wait. */
+  readonly catalogSettleTimeout?: Duration.Input
 }
 
 type FormReply = {
@@ -480,6 +483,7 @@ export async function startWire(options: WireOptions = {}) {
         options.cancelDrainTimeout === undefined
           ? effect
           : Effect.provideService(effect, ACPTurn.CancelDrainTimeout, options.cancelDrainTimeout),
+      (effect) => Effect.provideService(effect, ACPCatalog.SettleTimeout, options.catalogSettleTimeout ?? "50 millis"),
       Effect.provide(Logger.layer([Logger.make((log) => logs.push({ message: log.message, cause: log.cause }))])),
     ),
   )

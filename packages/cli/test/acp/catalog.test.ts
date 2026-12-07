@@ -124,4 +124,32 @@ describe("acp catalog and config options over the wire", () => {
     )
     expect(currentValue(selected, "model")).toBe("test/second-model")
   })
+
+  test("includes a provider that registers after the plugin wait (#68905)", async () => {
+    await using acp = await startWire({ catalogSettleTimeout: "2500 millis" })
+    acp.server.catalog.models.splice(1)
+    await acp.initialize()
+    // The issue's stand-in registers its late provider 1 second after setup returns; the settle window
+    // must be longer than that, with margin for a loaded machine, or the first read ships without it.
+    const registered = Bun.sleep(1000).then(() => {
+      acp.server.catalog.models.push({ ...secondModel, providerID: "late", name: "Late Model" })
+      acp.server.catalog.providers.push({ id: "late", name: "Late Provider", activation: "auto", package: "" })
+    })
+
+    const session = await acp.newSession()
+    await registered
+    const selected = await acp.request("session/set_config_option", {
+      sessionId: session.sessionId,
+      configId: "model",
+      value: "late/second-model",
+    })
+
+    expect(session.configOptions).toContainEqual(
+      expect.objectContaining({
+        id: "model",
+        options: expect.arrayContaining([{ value: "late/second-model", name: "Late Provider / Late Model" }]),
+      }),
+    )
+    expect(currentValue(selected, "model")).toBe("late/second-model")
+  })
 })
