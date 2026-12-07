@@ -2,8 +2,10 @@ import { EOL } from "node:os"
 import { Effect, Option } from "effect"
 import { Commands } from "../commands"
 import { Runtime } from "../../framework/runtime"
+import { OpenCode } from "@opencode/client"
 import { Service, type Endpoint } from "@opencode/client/effect/service"
 import { ServerConnection } from "../../services/server-connection"
+import { waitForPlugins } from "../../services/plugin-startup"
 
 const methods = new Set(["delete", "get", "head", "options", "patch", "post", "put"])
 
@@ -22,6 +24,9 @@ export default Runtime.handler(
       mismatch: "ignore",
     })
     const endpoint = server.endpoint
+    // Catalog endpoints answer with whatever is loaded, and a one-shot command exits before a cold Location's first
+    // plugin activation finishes. Wait for it, the same way models, debug agents, auth and mcp do.
+    yield* waitForPlugins(OpenCode.make({ baseUrl: endpoint.url, headers: Service.headers(endpoint) }), process.cwd())
     const params = Option.getOrElse(input.param, () => ({}))
     const request = yield* resolveRequest(endpoint, input.request, params)
     const headers = new Headers(Service.headers(endpoint))
