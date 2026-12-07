@@ -106,6 +106,7 @@ import { COMMAND_PALETTE_COMMAND, Keymap, type KeymapCommand } from "./context/k
 
 import { DialogVariant } from "./component/dialog-variant"
 import { destroyRenderer, setTerminalTitle } from "./util/renderer"
+import { watchTerminalSize } from "./util/terminal-size"
 import { cliErrorMessage, errorFormat } from "./util/error"
 import { AttentionProvider } from "./context/attention"
 import { StorageProvider, useStorage } from "./context/storage"
@@ -282,7 +283,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
           const { Drive } = yield* Effect.promise(() => import("@opencode/simulation/frontend"))
           return yield* Drive.create(options, input.app.version)
         }
-        return yield* Effect.acquireRelease(
+        const renderer = yield* Effect.acquireRelease(
           Effect.tryPromise({
             try: () => createCliRenderer(options),
             catch: (error) => (error instanceof Error ? error : new Error(String(error))),
@@ -293,6 +294,12 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
               await renderer.closed.catch(() => {})
             }),
         )
+        // This renderer owns process.stdout, so polling can recover a resize SIGWINCH never delivered.
+        yield* Effect.acquireRelease(
+          Effect.sync(() => watchTerminalSize(renderer)),
+          (stop) => Effect.sync(stop),
+        )
+        return renderer
       })
       renderer.setMaxListeners(15)
       const clipboard = yield* Effect.acquireRelease(
