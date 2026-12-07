@@ -6,6 +6,7 @@ import type { StandardJSONSchemaV1, StandardSchemaV1 } from "@standard-schema/sp
 import { Effect, JsonPointer, JsonSchema, Result, Schema, SchemaAST, SchemaIssue, SchemaRepresentation } from "effect"
 import { $ZodType, toJSONSchema } from "zod/v4/core"
 import { Permission } from "../permission.js"
+import { sortJsonKeys } from "../util/canonical-json.js"
 
 const formatEffectIssues = SchemaIssue.makeFormatterStandardSchemaV1()
 
@@ -237,13 +238,19 @@ const cached = (cache: WeakMap<object, JsonSchema.JsonSchema>, schema: object, m
 const inputJsonSchema = (schema: Tool.ValueSchema<any>): JsonSchema.JsonSchema => {
   if (schema === undefined || schema === null) return {}
   if (isStandardSchema(schema)) return cached(inputJsonSchemas, schema, () => standardJsonSchema(schema, "input"))
-  if (!Schema.isSchema(schema)) return schema
+  // Raw JSON Schemas come from anywhere, such as an MCP server or proxy that re-encodes
+  // members in another order. Their key order carries no meaning, so canonicalize it and
+  // signatures of an unchanged schema stay identical.
+  if (!Schema.isSchema(schema))
+    return cached(inputJsonSchemas, schema, () => sortJsonKeys(schema) as JsonSchema.JsonSchema)
   return cached(inputJsonSchemas, schema, () => emptyInputJsonSchema(schema) ?? toJsonSchema(schema))
 }
 
 const outputJsonSchema = (schema: Tool.ValueSchema<any>): JsonSchema.JsonSchema => {
   if (isStandardSchema(schema)) return cached(outputJsonSchemas, schema, () => standardJsonSchema(schema, "output"))
-  return Schema.isSchema(schema) ? cached(outputJsonSchemas, schema, () => toJsonSchema(schema)) : schema
+  return Schema.isSchema(schema)
+    ? cached(outputJsonSchemas, schema, () => toJsonSchema(schema))
+    : cached(outputJsonSchemas, schema, () => sortJsonKeys(schema) as JsonSchema.JsonSchema)
 }
 
 const standardJsonSchema = (schema: StandardSchemaV1<any, any>, io: "input" | "output"): JsonSchema.JsonSchema => {

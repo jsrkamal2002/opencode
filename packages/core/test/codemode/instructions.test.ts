@@ -135,4 +135,67 @@ describe("CodeModeInstructions", () => {
       expect(reordered.text).toBe("")
     }).pipe(Effect.provide(layer))
   })
+
+  it.effect("ignores JSON member order when deciding a tool listing changed", () => {
+    const layer = AppNodeBuilder.build(Tool.node, [
+      Location.node.replace(Location.boundNode({ directory: AbsolutePath.make("/project") })),
+    ])
+    // An MCP-style tool: its input is a raw JSON Schema, as a server or proxy sent it.
+    const info = (properties: Record<string, unknown>) => ({
+      name: "info",
+      description: "Return info",
+      options: { codemode: { pinned: true } },
+      input: { type: "object", properties },
+      output: Schema.Unknown,
+      execute: () => Effect.succeed({ output: null }),
+    })
+
+    return Effect.gen(function* () {
+      const tools = yield* Tool.Service
+      const read = (
+        properties: Record<string, unknown>,
+        previous?: { values: Readonly<Record<string, Schema.Json>> },
+      ) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            yield* tools.transform((editor) => editor.add(info(properties)))
+            const snapshot = yield* tools.snapshot()
+            const instructions = CodeModeInstructions.make(snapshot.codeModeCatalog)
+            if (previous === undefined) {
+              const initialized = yield* readInitial(instructions)
+              return { ...initialized, changed: true }
+            }
+            return yield* readUpdate(instructions, previous)
+          }),
+        )
+
+      const fields = {
+        category: { type: "string" },
+        refresh: { type: "boolean" },
+        includeEngines: { type: "boolean" },
+        includeDisabled: { type: "boolean" },
+      }
+      const initialized = yield* read(fields)
+      expect(initialized.text).toContain("category?: string")
+
+      // The same schema with its members rotated: nothing changed semantically, so nothing is reported.
+      const rotated = yield* read(
+        {
+          includeDisabled: fields.includeDisabled,
+          category: fields.category,
+          refresh: fields.refresh,
+          includeEngines: fields.includeEngines,
+        },
+        initialized,
+      )
+      expect(rotated.changed).toBe(false)
+      expect(rotated.text).toBe("")
+
+      // A real change still updates the listing.
+      const changed = yield* read({ ...fields, category: { type: "number" } }, rotated)
+      expect(changed.changed).toBe(true)
+      expect(changed.text).toContain("Changed tool listings supersede the previously listed ones:")
+      expect(changed.text).toContain("category?: number")
+    }).pipe(Effect.provide(layer))
+  })
 })
