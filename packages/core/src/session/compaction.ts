@@ -764,8 +764,9 @@ export const layer = Layer.effect(
       const summary = previous !== undefined && !SessionHistory.isNativeCompaction(previous) ? previous : undefined
       // TODO: Read the previous summary from the hooked request once it no longer merges summary and recent into one
       // message. Until then it is rebuilt from storage, which drops a compaction hook's edits to that message.
+      const { recent: _, recentMedia: __, ...summaryMetadata } = summary?.metadata ?? {}
       const lead = summary
-        ? toLLMMessages([{ ...summary, metadata: { ...summary.metadata, recent: "" } }], context.model.ref)
+        ? toLLMMessages([{ ...summary, metadata: summaryMetadata }], context.model.ref)
         : request.messages.slice(0, end)
       const recent = summary ? SessionRecentText.kept(summary) : ""
 

@@ -1,5 +1,7 @@
 export * as SessionRecentText from "./recent-text.js"
 
+import { Option, Schema } from "effect"
+import { Mime } from "../mime.js"
 import type { SessionMessage } from "./message.js"
 import type { SessionStored } from "./stored.js"
 
@@ -11,6 +13,57 @@ const TOOL_OUTPUT_MAX_CHARS = 1_250
  */
 export const kept = (message: SessionMessage.CompactionCompleted) =>
   typeof message.metadata?.recent === "string" ? message.metadata.recent : ""
+
+/** Media a summary keeps beside its recent text, restored by history from the tool results in it. */
+export interface KeptMedia extends Schema.Schema.Type<typeof KeptMedia> {}
+export const KeptMedia = Schema.Struct({
+  mime: Schema.String,
+  uri: Schema.String,
+  name: Schema.String.pipe(Schema.optional),
+})
+const KeptMediaList = Schema.Array(KeptMedia)
+const decodeKeptMedia = Schema.decodeUnknownOption(KeptMediaList)
+
+/** The media kept beside the recent text of a summary, if any. */
+export const keptMedia = (message: SessionMessage.CompactionCompleted): ReadonlyArray<KeptMedia> =>
+  Option.getOrElse(decodeKeptMedia(message.metadata?.recentMedia), () => [])
+
+/**
+ * Media in completed tool results that no later assistant text has consumed, oldest first, each with the index of
+ * the message holding it. The text form of a tool result only names its media, so this is what keeps the model
+ * from reading an image it cannot see.
+ */
+export const unconsumedToolMedia = (messages: ReadonlyArray<SessionMessage.Info | SessionStored.User>) => {
+  const kept: Array<{ readonly message: number; readonly media: KeptMedia }> = []
+  let consumed = false
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index]!
+    if (message.type !== "assistant") continue
+    for (const part of message.content.toReversed()) {
+      if (part.type === "text") {
+        if (part.text.trim() !== "") consumed = true
+        continue
+      }
+      if (consumed || part.type !== "tool" || part.state.status !== "completed") continue
+      for (const item of part.state.content.toReversed()) {
+        if (item.type !== "file" || !isMedia(item.mime)) continue
+        kept.unshift({ message: index, media: { mime: item.mime, uri: item.uri, name: item.name } })
+      }
+    }
+  }
+  return kept
+}
+
+/** Media a model can receive as a part: images, audio, video and PDFs. */
+const isMedia = (mime: string) => {
+  const essence = Mime.essence(mime)
+  return (
+    essence.startsWith("image/") ||
+    essence.startsWith("audio/") ||
+    essence.startsWith("video/") ||
+    essence === "application/pdf"
+  )
+}
 
 /** One message as the recent, verbatim part of a summary shows it. Empty for messages that part leaves out. */
 export const messageToText = (message: SessionMessage.Info | SessionStored.User): string => {

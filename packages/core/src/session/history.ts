@@ -301,10 +301,41 @@ const withRecentText = Effect.fnUntraced(function* (
     .orderBy(asc(SessionMessageTable.seq))
     .all()
     .pipe(Effect.orDie)
-  // The recent text names attachments by mime and name only, so their bytes are never read.
-  const kept = yield* Effect.forEach(yield* withParts(db, rows), decodeStoredRow, { concurrency: 1 })
+  const stored = yield* withParts(db, rows)
+  const kept = yield* Effect.forEach(stored, decodeStoredRow, { concurrency: 1 })
   const recent = kept.map(SessionRecentText.messageToText).filter(Boolean).join("\n\n")
-  return [{ ...first, message: { ...compaction, metadata: { ...compaction.metadata, recent } } }, ...entries.slice(1)]
+  const media = yield* unconsumedMedia(db, stored, kept)
+  return [
+    {
+      ...first,
+      message: {
+        ...compaction,
+        metadata: { ...compaction.metadata, recent, ...(media.length === 0 ? {} : { recentMedia: media }) },
+      },
+    },
+    ...entries.slice(1),
+  ]
+})
+
+/**
+ * The media of tool results no later assistant text has consumed, with their bytes restored. The recent text of
+ * everything before them is plain text, so only the messages from the first such result on are hydrated.
+ */
+const unconsumedMedia = Effect.fnUntraced(function* (
+  db: DatabaseService,
+  rows: ReadonlyArray<typeof SessionMessageTable.$inferSelect>,
+  decoded: ReadonlyArray<SessionMessage.Info | SessionStored.User>,
+) {
+  const pending = SessionRecentText.unconsumedToolMedia(decoded)
+  const start = pending.reduce((first, item) => Math.min(first, item.message), decoded.length)
+  if (start === decoded.length) return []
+  // Hydration only adds bytes, so rescanning the hydrated suffix finds the same results with their media restored.
+  const hydrated = yield* Effect.forEach(yield* SessionBlob.hydrate(db, rows.slice(start)), decodeStoredRow, {
+    concurrency: 1,
+  })
+  return SessionRecentText.unconsumedToolMedia(hydrated)
+    .map((item) => item.media)
+    .filter((item) => item.uri.startsWith("data:"))
 })
 
 export const load = Effect.fn("SessionHistory.load")(function* (

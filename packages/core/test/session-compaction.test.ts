@@ -36,7 +36,8 @@ import { SessionProjector } from "@opencode/core/session/projector"
 import { SessionRecentText } from "@opencode/core/session/recent-text"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { toLLMMessages } from "@opencode/core/session/runner/to-llm-message"
-import { SessionMessageTable, SessionTable } from "@opencode/core/session/sql"
+import { BlobTable, SessionMessageTable, SessionTable } from "@opencode/core/session/sql"
+import { SessionBlob } from "@opencode/core/session/blob"
 import { SessionStore } from "@opencode/core/session/store"
 import { Session } from "@opencode/core/session"
 import { Location } from "@opencode/core/location"
@@ -147,6 +148,102 @@ it.effect("compaction describes tool media without embedding base64", () =>
 
     expect(recent).toContain("[Tool result]: Image read successfully\n[Attached image/png: pixel.png]")
     expect(recent).not.toContain(base64)
+  }),
+)
+
+it.effect("compaction keeps tool media no later assistant text consumed", () =>
+  Effect.gen(function* () {
+    const base64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB"
+    const id = Session.ID.make("ses_tool_media_unconsumed")
+    const session = yield* insertSession(id)
+    const messages = [
+      textUser("Earlier question"),
+      textUser("Read it"),
+      readAssistant([
+        { type: "text", text: "Image read successfully" },
+        { type: "file", uri: `data:image/png;base64,${base64}`, mime: "image/png", name: "pixel.png" },
+      ]),
+    ]
+    yield* storeMessages(id, messages)
+    expect(yield* compactManually(session, messages)).toEqual({ status: "completed" })
+
+    const store = yield* SessionStore.Service
+    const [compaction] = yield* store.context(id)
+    const [checkpoint] = toLLMMessages([compaction!], resolved.ref)
+    // The recent text still names the attachment, and the checkpoint keeps it visible.
+    expect(JSON.stringify(checkpoint?.content)).toContain("[Attached image/png: pixel.png]")
+    expect(checkpoint?.content).toContainEqual(
+      expect.objectContaining({
+        type: "media",
+        filename: "pixel.png",
+        media: expect.objectContaining({ source: { type: "base64", data: base64, mediaType: "image/png" } }),
+      }),
+    )
+  }),
+)
+
+it.effect("compaction leaves out tool media a later assistant text consumed", () =>
+  Effect.gen(function* () {
+    const id = Session.ID.make("ses_tool_media_consumed")
+    const session = yield* insertSession(id)
+    const messages = [
+      textUser("Earlier question"),
+      textUser("Read it"),
+      readAssistant([
+        { type: "text", text: "Image read successfully" },
+        {
+          type: "file",
+          uri: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB",
+          mime: "image/png",
+          name: "pixel.png",
+        },
+      ]),
+      textAssistant("The image is a single pixel."),
+    ]
+    yield* storeMessages(id, messages)
+    expect(yield* compactManually(session, messages)).toEqual({ status: "completed" })
+
+    const store = yield* SessionStore.Service
+    const [compaction] = yield* store.context(id)
+    const [checkpoint] = toLLMMessages([compaction!], resolved.ref)
+    expect(checkpoint?.content.some((part) => part.type === "media")).toBe(false)
+  }),
+)
+
+it.effect("compaction restores tool media stored as a blob", () =>
+  Effect.gen(function* () {
+    const base64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB"
+    const bytes = Buffer.from(base64, "base64")
+    const hash = SessionBlob.hashBytes(bytes)
+    const db = (yield* Database.Service).db
+    yield* db
+      .insert(BlobTable)
+      .values({ hash, mime: "image/png", bytes: bytes.length, data: bytes })
+      .run()
+      .pipe(Effect.orDie)
+    const id = Session.ID.make("ses_tool_media_blob")
+    const session = yield* insertSession(id)
+    const messages = [
+      textUser("Earlier question"),
+      textUser("Read it"),
+      readAssistant([
+        { type: "text", text: "Image read successfully" },
+        { type: "file", uri: `media:${hash}`, mime: "image/png", name: "pixel.png" },
+      ]),
+    ]
+    yield* storeMessages(id, messages)
+    expect(yield* compactManually(session, messages)).toEqual({ status: "completed" })
+
+    const store = yield* SessionStore.Service
+    const [compaction] = yield* store.context(id)
+    const [checkpoint] = toLLMMessages([compaction!], resolved.ref)
+    expect(checkpoint?.content).toContainEqual(
+      expect.objectContaining({
+        type: "media",
+        filename: "pixel.png",
+        media: expect.objectContaining({ source: { type: "base64", data: base64, mediaType: "image/png" } }),
+      }),
+    )
   }),
 )
 
@@ -635,6 +732,36 @@ const storeMessages = (sessionID: Session.ID, messages: readonly SessionMessage.
     yield* Bus.reserveSequence(db, sessionID, messages.length)
   })
 
+/** An assistant message holding one completed `read` call with this output. */
+const readAssistant = (content: SessionMessage.ToolStateCompleted["content"]) =>
+  Schema.decodeUnknownSync(SessionMessage.Assistant)({
+    id: SessionMessage.ID.create(),
+    type: "assistant",
+    agent: Agent.defaultID,
+    model: { id: "summary-model", providerID: "test" },
+    content: [
+      {
+        type: "tool",
+        id: "call_read",
+        name: "read",
+        state: { status: "completed", input: {}, content },
+        time: { created: 0 },
+      },
+    ],
+    time: { created: 0, completed: 0 },
+  })
+
+/** An assistant message that only wrote text. */
+const textAssistant = (text: string) =>
+  Schema.decodeUnknownSync(SessionMessage.Assistant)({
+    id: SessionMessage.ID.create(),
+    type: "assistant",
+    agent: Agent.defaultID,
+    model: { id: "summary-model", providerID: "test" },
+    content: [{ type: "text", text }],
+    time: { created: 0, completed: 0 },
+  })
+
 /** The recent text a manual compaction keeps when the latest exchange is one tool call with this output. */
 const recentWithToolOutput = (id: Session.ID, content: SessionMessage.ToolStateCompleted["content"]) =>
   Effect.gen(function* () {
@@ -646,23 +773,7 @@ const recentWithToolOutput = (id: Session.ID, content: SessionMessage.ToolStateC
         text,
         time: { created: DateTime.makeUnsafe(0) },
       })
-    const assistant = Schema.decodeUnknownSync(SessionMessage.Assistant)({
-      id: SessionMessage.ID.create(),
-      type: "assistant",
-      agent: Agent.defaultID,
-      model: { id: "summary-model", providerID: "test" },
-      content: [
-        {
-          type: "tool",
-          id: "call_read",
-          name: "read",
-          state: { status: "completed", input: {}, content },
-          time: { created: 0 },
-        },
-      ],
-      time: { created: 0, completed: 0 },
-    })
-    const messages = [user("Earlier question"), user("Read it"), assistant]
+    const messages = [user("Earlier question"), user("Read it"), readAssistant(content)]
     yield* storeMessages(id, messages)
     expect(yield* compactManually(session, messages)).toEqual({
       status: "completed",
@@ -1441,6 +1552,42 @@ it.effect("automatic compaction swaps in the background summary without another 
         Bus.versionedType(SessionEvent.Compaction.Started.type, 1),
         Bus.versionedType(SessionEvent.Compaction.Ended.type, 1),
       ].toSorted(),
+    )
+  }),
+)
+
+it.effect("automatic compaction keeps unconsumed tool media from the tail of a swapped-in summary", () =>
+  Effect.gen(function* () {
+    requests = []
+    const base64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB"
+    const store = yield* SessionStore.Service
+    const compaction = yield* SessionCompaction.Service
+    const sessionID = Session.ID.make("ses_precompute_swap_media")
+    const session = yield* insertSession(sessionID)
+    const history = precomputeHistory()
+    const due = [
+      ...history.due,
+      readAssistant([
+        { type: "text", text: "Image read successfully" },
+        { type: "file", uri: `data:image/png;base64,${base64}`, mime: "image/png", name: "pixel.png" },
+      ]),
+    ]
+    yield* storeMessages(sessionID, due)
+
+    yield* compaction.precompute(Effect.succeed(loaded(session, history.near)))
+    expect(yield* compaction.compact({ reason: "auto", context: loaded(session, due) })).toEqual({
+      status: "completed",
+    })
+    // The held summary predates the read, so the swapped-in checkpoint has to carry the image itself.
+    expect(requests).toHaveLength(1)
+    const [checkpoint] = yield* store.context(sessionID)
+    const [message] = toLLMMessages([checkpoint!], resolved.ref)
+    expect(message?.content).toContainEqual(
+      expect.objectContaining({
+        type: "media",
+        filename: "pixel.png",
+        media: expect.objectContaining({ source: { type: "base64", data: base64, mediaType: "image/png" } }),
+      }),
     )
   }),
 )
